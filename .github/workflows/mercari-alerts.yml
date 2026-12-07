@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: mercari-alerts
@@ -26,19 +26,27 @@ jobs:
 
       - run: pip install -r requirements.txt
 
-      - name: Check Mercari
+      - name: Load seen listings
+        uses: actions/cache/restore@v4
+        with:
+          path: state/seen.json
+          key: seen-${{ github.run_id }}
+          restore-keys: seen-
+
+      - name: Check for new listings
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SEARCHES: ${{ secrets.SEARCHES }}
-        run: python mercari_bot.py
+          STATE_FILE: state/seen.json
+        run: |
+          mkdir -p state
+          [ -f state/seen.json ] || [ ! -f seen.json ] || cp seen.json state/seen.json
+          python mercari_bot.py
 
       - name: Save seen listings
-        run: |
-          if [ -n "$(git status --porcelain seen.json)" ]; then
-            git config user.name "mercari-bot"
-            git config user.email "mercari-bot@users.noreply.github.com"
-            git add seen.json
-            git commit -m "Update seen listings" -q
-            git pull --rebase -q && git push -q
-          fi
+        if: always() && hashFiles('state/seen.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: state/seen.json
+          key: seen-${{ github.run_id }}-${{ github.run_attempt }}
