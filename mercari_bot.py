@@ -26,6 +26,9 @@ Settings (environment variables):
   STATE_FILE           optional: where seen IDs are kept (default seen.json)
   MAX_ALERTS_PER_RUN   optional: cap per search per check (default 15)
   SEARCH_DELAY         optional: seconds to wait between searches (default 3)
+  LOG_DETAILS          optional: set to 1 to show search names and errors in the
+                       log. Off by default, because GitHub Actions logs of public
+                       repos can be read by anyone.
 """
 
 import argparse
@@ -54,6 +57,7 @@ MAX_ALERTS = int(os.environ.get("MAX_ALERTS_PER_RUN", "15"))
 SEEN_CAP = 500             # IDs remembered per search
 ALERTED_CAP = 3000         # recently alerted IDs, to avoid repeats across overlapping searches
 SEARCH_DELAY = float(os.environ.get("SEARCH_DELAY", "3"))  # seconds between searches, to stay polite
+LOG_DETAILS = os.environ.get("LOG_DETAILS", "") == "1"
 FAIL_ALERT_AFTER = 6       # consecutive failed checks of one search before a warning is sent
 
 BROWSER_HEADERS = {
@@ -413,11 +417,12 @@ async def check_once(tg, state):
     for n, (label, url) in enumerate(searches):
         if n:
             time.sleep(SEARCH_DELAY)
+        name = label if LOG_DETAILS else f"search #{n + 1}"
         entry = state["searches"].setdefault(search_key(url), {"seen": []})
         try:
             items = await fetch(m, url)
         except Exception as e:  # network error, site change, block, etc.
-            print(f"! {label}: failed: {e!r}", file=sys.stderr)
+            print(f"! {name}: failed: " + (repr(e) if LOG_DETAILS else type(e).__name__), file=sys.stderr)
             entry["fails"] = entry.get("fails", 0) + 1
             if entry["fails"] >= FAIL_ALERT_AFTER and not entry.get("warned"):
                 broken.append((label, str(e)[:150]))
@@ -429,14 +434,14 @@ async def check_once(tg, state):
 
         seen = set(entry["seen"])
         if not entry.get("init"):
-            print(f"- {label}: first run, remembering {len(items)} current listings (no alerts)")
+            print(f"- {name}: first run, remembering {len(items)} current listings (no alerts)")
             newly_watched.append((label, len(items)))
             entry["init"] = True
         else:
             new = [it for it in items if it.id not in seen]
             dupes = [it for it in new if it.id in alerted_set]
             new = [it for it in new if it.id not in alerted_set]
-            print(f"- {label}: {len(items)} listings, {len(new)} new"
+            print(f"- {name}: {len(items)} listings, {len(new)} new"
                   + (f" ({len(dupes)} already sent via another search)" if dupes else ""))
             for it in new:
                 alerted.insert(0, it.id)
