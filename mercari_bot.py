@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 """
-Mercari Japan -> Telegram new-listing alerts.
+Mercari Japan / Yahoo -> Telegram new-listing alerts.
 
-No Mercari account needed. Reads Mercari search URLs, checks them for listings
-it has not seen before, and sends each new one to a Telegram chat.
+No account needed anywhere. Reads a list of links, checks each for listings it
+has not seen before, and sends each new one to a Telegram chat.
+
+Supported links (one per line in SEARCHES or searches.txt):
+  - Mercari search        https://jp.mercari.com/search?keyword=...&brand_id=...
+  - Mercari seller        https://jp.mercari.com/user/profile/123456789
+  - Mercari Shops store   https://jp.mercari.com/shops/profile/AbCdEf...
+  - Yahoo Shopping store  https://store.shopping.yahoo.co.jp/<store>/search.html?p=...
+  - Yahoo Auctions search https://auctions.yahoo.co.jp/search/search?...
 
 Usage:
   python mercari_bot.py                 # check once (used by GitHub Actions)
@@ -14,7 +21,7 @@ Usage:
 Settings (environment variables):
   TELEGRAM_BOT_TOKEN   token from @BotFather                       (required)
   TELEGRAM_CHAT_ID     chat to send alerts to                      (required)
-  SEARCHES             optional: search URLs, one per line. If set, it is used
+  SEARCHES             optional: links, one per line. If set, it is used
                        instead of searches.txt (handy for keeping them private).
   STATE_FILE           optional: where seen IDs are kept (default seen.json)
   MAX_ALERTS_PER_RUN   optional: cap per search per check (default 15)
@@ -27,11 +34,14 @@ import hashlib
 import html
 import json
 import os
+import re
 import sys
 import time
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from typing import List, Optional
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 import httpx
 from mercapi import Mercapi
@@ -41,10 +51,17 @@ HERE = Path(__file__).resolve().parent
 SEARCHES_FILE = HERE / "searches.txt"
 STATE_FILE = Path(os.environ.get("STATE_FILE", HERE / "seen.json"))
 MAX_ALERTS = int(os.environ.get("MAX_ALERTS_PER_RUN", "15"))
-SEEN_CAP = 500             # IDs remembered per search (each check reads the newest 120)
+SEEN_CAP = 500             # IDs remembered per search
 ALERTED_CAP = 3000         # recently alerted IDs, to avoid repeats across overlapping searches
 SEARCH_DELAY = float(os.environ.get("SEARCH_DELAY", "3"))  # seconds between searches, to stay polite
-FAIL_ALERT_AFTER = 6       # consecutive failed checks before a warning is sent
+FAIL_ALERT_AFTER = 6       # consecutive failed checks of one search before a warning is sent
+
+BROWSER_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"),
+    "Accept-Language": "ja,en;q=0.8",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+}
 
 CONDITIONS = {
     1: "New / unused",
@@ -56,7 +73,22 @@ CONDITIONS = {
 }
 
 
-# ---------------------------------------------------------------- searches
+@dataclass
+class Listing:
+    id: str
+    url: str
+    name: str = ""
+    price: Optional[int] = None
+    thumb: Optional[str] = None
+    condition: str = ""
+    created: Optional[datetime] = None
+
+
+class LayoutError(Exception):
+    """A page loaded but no listings could be read from it."""
+
+
+# ---------------------------------------------------------------- link list
 
 def load_searches():
     """Return a list of (label, url). Lines: 'URL' or 'URL | label'. # = comment."""
@@ -70,11 +102,39 @@ def load_searches():
             continue
         url, _, label = line.partition("|")
         url, label = url.strip(), label.strip()
-        if not label:
-            q = parse_qs(urlparse(url).query)
-            label = q.get("keyword", ["(no keyword)"])[0] or "(no keyword)"
-        out.append((label, url))
+        out.append((label or default_label(url), url))
     return out
+
+
+def default_label(url):
+    u = urlparse(url)
+    q = parse_qs(u.query)
+    kind = source_of(url)
+    if kind == "mercari_seller":
+        return f"Mercari seller {u.path.rstrip('/').split('/')[-1]}"
+    if kind == "mercari_shop":
+        return f"Mercari shop {u.path.rstrip('/').split('/')[-1][:8]}"
+    if kind == "yahoo_shopping":
+        return f"Yahoo store {u.path.strip('/').split('/')[0]}: {q.get('p', [''])[0]}"
+    if kind == "yahoo_auctions":
+        return f"Yahoo Auctions: {q.get('va', q.get('p', ['']))[0]}"
+    return q.get("keyword", [""])[0] or "Mercari search"
+
+
+def source_of(url):
+    u = urlparse(url)
+    host, path = u.netloc.lower(), u.path
+    if host.endswith("mercari.com"):
+        if re.search(r"/user/profile/\d+", path):
+            return "mercari_seller"
+        if "/shops/profile/" in path:
+            return "mercari_shop"
+        return "mercari_search"
+    if host == "store.shopping.yahoo.co.jp":
+        return "yahoo_shopping"
+    if host.endswith("auctions.yahoo.co.jp"):
+        return "yahoo_auctions"
+    return "unknown"
 
 
 def _ints(q, key):
@@ -96,7 +156,7 @@ def url_to_search_args(url):
     """Translate a jp.mercari.com search URL into mercapi search() arguments.
 
     The sort is always 'newest first', whatever the URL says, because the bot
-    is looking for new listings.
+    is looking for new listings. Unknown URL parameters are ignored.
     """
     q = parse_qs(urlparse(url).query)
     status_raw = ",".join(q.get("status", ["on_sale"]))
@@ -133,6 +193,131 @@ def search_key(url):
     return hashlib.sha256(url.encode()).hexdigest()[:16]
 
 
+# ---------------------------------------------------------------- fetchers
+
+def _mercari_listing(it):
+    item_type = getattr(it, "item_type", "") or ""
+    url = (f"https://jp.mercari.com/shops/product/{it.id_}" if item_type == "ITEM_TYPE_BEYOND"
+           else f"https://jp.mercari.com/item/{it.id_}")
+    price = getattr(it, "real_price", it.price) if hasattr(it, "real_price") else it.price
+    thumbs = getattr(it, "thumbnails", None) or []
+    return Listing(
+        id=it.id_, url=url, name=it.name, price=price,
+        thumb=thumbs[0] if thumbs else None,
+        condition=CONDITIONS.get(getattr(it, "item_condition_id", None), ""),
+        created=getattr(it, "created", None),
+    )
+
+
+async def fetch_mercari_search(m, url):
+    res = await m.search(**url_to_search_args(url))
+    return [_mercari_listing(it) for it in res.items]
+
+
+async def fetch_mercari_seller(m, url):
+    seller_id = re.search(r"/user/profile/(\d+)", urlparse(url).path).group(1)
+    res = await m.items(seller_id)
+    if res is None:
+        raise LayoutError(f"seller {seller_id} not found")
+    items = [it for it in res.items if "on_sale" in str(it.status).lower()]
+    items.sort(key=lambda it: it.created or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+    return [_mercari_listing(it) for it in items]
+
+
+@dataclass
+class _ShopSearch(SRD):
+    shop_ids: List[str] = field(default_factory=list)
+
+    @property
+    def data(self):
+        d = super().data
+        d["searchCondition"]["shopIds"] = self.shop_ids
+        return d
+
+
+async def fetch_mercari_shop(m, url):
+    shop_id = urlparse(url).path.rstrip("/").split("/")[-1]
+    req = _ShopSearch(
+        SRD.SearchConditions(
+            query="", status=[SRD.Status.STATUS_ON_SALE],
+            sort_by=SRD.SortBy.SORT_CREATED_TIME, sort_order=SRD.SortOrder.ORDER_DESC,
+        ),
+        None,
+        shop_ids=[shop_id],
+    )
+    res = await m._search_impl(req)
+    return [_mercari_listing(it) for it in res.items]
+
+
+def _get_html(url):
+    r = httpx.get(url, headers=BROWSER_HEADERS, timeout=30, follow_redirects=True)
+    r.raise_for_status()
+    return r.text
+
+
+def _with_param(url, key, value):
+    u = urlparse(url)
+    q = parse_qs(u.query, keep_blank_values=True)
+    q[key] = [value]
+    return urlunparse(u._replace(query=urlencode(q, doseq=True)))
+
+
+def fetch_yahoo_shopping(url):
+    store = urlparse(url).path.strip("/").split("/")[0]
+    page = _get_html(_with_param(url, "X", "99"))  # X=99: newest arrivals first
+    pat = re.compile(
+        r'(?:https?://store\.shopping\.yahoo\.co\.jp)?/' + re.escape(store) +
+        r'/([A-Za-z0-9_-]+)\.html')
+    ids = []
+    for code in pat.findall(page):
+        if code not in ids and code not in ("search", "index", "info", "guide"):
+            ids.append(code)
+    if not ids:
+        raise LayoutError("no products found on the Yahoo Shopping page")
+    return [Listing(id=f"ys:{store}:{c}",
+                    url=f"https://store.shopping.yahoo.co.jp/{store}/{c}.html") for c in ids]
+
+
+def fetch_yahoo_auctions(url):
+    page = _get_html(url)
+    ids = []
+    for aid in re.findall(r'/jp/auction/([a-z]?\d{6,})', page) + \
+            re.findall(r'"auctionId"\s*:\s*"([a-z]?\d{6,})"', page):
+        if aid not in ids:
+            ids.append(aid)
+    if not ids:
+        raise LayoutError("no auctions found on the Yahoo Auctions page")
+    out = []
+    for aid in ids:
+        lst = Listing(id=f"ya:{aid}", url=f"https://auctions.yahoo.co.jp/jp/auction/{aid}")
+        tag = re.search(r'<a[^>]*data-auction-id="' + aid + r'"[^>]*>', page)
+        if tag:
+            t = tag.group(0)
+            title = re.search(r'data-auction-title="([^"]*)"', t)
+            price = re.search(r'data-auction-price="(\d+)"', t)
+            img = re.search(r'data-auction-img="([^"]*)"', t)
+            lst.name = html.unescape(title.group(1)) if title else ""
+            lst.price = int(price.group(1)) if price else None
+            lst.thumb = img.group(1) if img else None
+        out.append(lst)
+    return out
+
+
+async def fetch(m, url):
+    kind = source_of(url)
+    if kind == "mercari_search":
+        return await fetch_mercari_search(m, url)
+    if kind == "mercari_seller":
+        return await fetch_mercari_seller(m, url)
+    if kind == "mercari_shop":
+        return await fetch_mercari_shop(m, url)
+    if kind == "yahoo_shopping":
+        return await asyncio.to_thread(fetch_yahoo_shopping, url)
+    if kind == "yahoo_auctions":
+        return await asyncio.to_thread(fetch_yahoo_auctions, url)
+    raise LayoutError("this kind of link isn't supported")
+
+
 # ---------------------------------------------------------------- state
 
 def load_state():
@@ -141,7 +326,7 @@ def load_state():
             return json.loads(STATE_FILE.read_text())
         except json.JSONDecodeError:
             print("! seen.json was unreadable, starting fresh", file=sys.stderr)
-    return {"searches": {}, "failures": 0, "warned": False}
+    return {"searches": {}}
 
 
 def save_state(state):
@@ -185,109 +370,101 @@ class Telegram:
             self.text(caption, preview=True)
 
 
-def item_url(item):
-    if getattr(item, "item_type", "") == "ITEM_TYPE_BEYOND":
-        return f"https://jp.mercari.com/shops/product/{item.id_}"
-    return f"https://jp.mercari.com/item/{item.id_}"
-
-
-def format_item(label, item):
-    price = getattr(item, "real_price", item.price)
-    price_txt = f"¥{price:,}" if price is not None else "No price"
-    cond = CONDITIONS.get(getattr(item, "item_condition_id", None), "")
-    created = getattr(item, "created", None)
-    when = ""
-    if isinstance(created, datetime):
-        mins = int((datetime.now(timezone.utc) - created.astimezone(timezone.utc)).total_seconds() // 60)
-        when = f" · listed {mins} min ago" if 0 <= mins < 180 else ""
-    lines = [
-        f"🆕 <b>{html.escape(label)}</b>",
-        html.escape(item.name),
-        f"<b>{price_txt}</b>" + (f" · {cond}" if cond else "") + when,
-        f'<a href="{item_url(item)}">Open on Mercari</a>',
-    ]
+def format_listing(label, it):
+    lines = [f"🆕 <b>{html.escape(label)}</b>"]
+    if it.name:
+        lines.append(html.escape(it.name))
+    details = []
+    if it.price is not None:
+        details.append(f"<b>¥{it.price:,}</b>")
+    if it.condition:
+        details.append(it.condition)
+    if isinstance(it.created, datetime):
+        mins = int((datetime.now(timezone.utc) - it.created.astimezone(timezone.utc)).total_seconds() // 60)
+        if 0 <= mins < 180:
+            details.append(f"listed {mins} min ago")
+    if details:
+        lines.append(" · ".join(details))
+    site = "Yahoo" if "yahoo" in it.url else "Mercari"
+    lines.append(f'<a href="{it.url}">Open on {site}</a>')
     return "\n".join(lines)
+
+
+def send_listing(tg, label, it):
+    cap = format_listing(label, it)
+    if it.thumb:
+        tg.photo(it.thumb, cap)
+    else:
+        tg.text(cap, preview=True)  # Telegram's link preview shows the photo and title
 
 
 # ---------------------------------------------------------------- core
 
-async def fetch(mercapi, url):
-    res = await mercapi.search(**url_to_search_args(url))
-    return res.items
-
-
 async def check_once(tg, state):
     searches = load_searches()
     if not searches:
-        print("No searches found. Add URLs to searches.txt or the SEARCHES variable.")
+        print("No searches found. Add links to searches.txt or the SEARCHES variable.")
         return
-    mercapi = Mercapi()
-    any_ok = False
+    m = Mercapi()
     alerted = state.setdefault("alerted", [])
     alerted_set = set(alerted)
-    newly_watched = []
+    newly_watched, broken, recovered = [], [], []
+
     for n, (label, url) in enumerate(searches):
         if n:
             time.sleep(SEARCH_DELAY)
-        key = search_key(url)
+        entry = state["searches"].setdefault(search_key(url), {"seen": []})
         try:
-            items = await fetch(mercapi, url)
-        except Exception as e:  # network error, Mercari change, block, etc.
-            print(f"! {label}: search failed: {e!r}", file=sys.stderr)
+            items = await fetch(m, url)
+        except Exception as e:  # network error, site change, block, etc.
+            print(f"! {label}: failed: {e!r}", file=sys.stderr)
+            entry["fails"] = entry.get("fails", 0) + 1
+            if entry["fails"] >= FAIL_ALERT_AFTER and not entry.get("warned"):
+                broken.append((label, str(e)[:150]))
+                entry["warned"] = True
             continue
-        any_ok = True
-        entry = state["searches"].setdefault(key, {"seen": []})
-        seen = set(entry["seen"])
-        first_run = not entry["seen"]
-        new = [it for it in items if it.id_ not in seen]
+        if entry.get("warned"):
+            recovered.append(label)
+        entry["fails"], entry["warned"] = 0, False
 
-        if first_run:
+        seen = set(entry["seen"])
+        if not entry.get("init"):
             print(f"- {label}: first run, remembering {len(items)} current listings (no alerts)")
-            newly_watched.append(label)
+            newly_watched.append((label, len(items)))
+            entry["init"] = True
         else:
-            # Skip items already sent for another search that overlaps this one.
-            dupes = [it for it in new if it.id_ in alerted_set]
-            new = [it for it in new if it.id_ not in alerted_set]
+            new = [it for it in items if it.id not in seen]
+            dupes = [it for it in new if it.id in alerted_set]
+            new = [it for it in new if it.id not in alerted_set]
             print(f"- {label}: {len(items)} listings, {len(new)} new"
                   + (f" ({len(dupes)} already sent via another search)" if dupes else ""))
             for it in new:
-                alerted.insert(0, it.id_)
-                alerted_set.add(it.id_)
-            to_send = list(reversed(new[:MAX_ALERTS]))  # oldest first, newest last
-            for it in to_send:
-                thumb = it.thumbnails[0] if getattr(it, "thumbnails", None) else None
-                cap = format_item(label, it)
-                tg.photo(thumb, cap) if thumb else tg.text(cap, preview=True)
+                alerted.insert(0, it.id)
+                alerted_set.add(it.id)
+            for it in reversed(new[:MAX_ALERTS]):  # oldest first, newest last
+                send_listing(tg, label, it)
                 time.sleep(1.1)
             if len(new) > MAX_ALERTS:
                 tg.text(f"…and {len(new) - MAX_ALERTS} more new in <b>{html.escape(label)}</b>.\n"
                         f'<a href="{html.escape(url)}">Open the search</a>')
 
-        # Newest IDs first, capped so the file doesn't grow forever.
-        current = [it.id_ for it in items]
+        current = [it.id for it in items]
         current_set = set(current)
-        merged = current + [i for i in entry["seen"] if i not in current_set]
-        entry["seen"] = merged[:SEEN_CAP]
+        entry["seen"] = (current + [i for i in entry["seen"] if i not in current_set])[:SEEN_CAP]
 
     del alerted[ALERTED_CAP:]
+
     if newly_watched:
-        names = "\n".join(f"• {html.escape(l)}" for l in newly_watched)
+        names = "\n".join(f"• {html.escape(l)} ({c} now)" for l, c in newly_watched)
         tg.text(f"✅ Now watching {len(newly_watched)} new search"
                 f"{'es' if len(newly_watched) > 1 else ''}:\n{names}\n"
-                "Current listings noted. You'll get a message for each new one.")
-
-    # Warn once if Mercari keeps failing (e.g. site change or IP block), and on recovery.
-    if any_ok:
-        if state.get("warned"):
-            tg.text("✅ Mercari checks are working again.")
-        state["failures"], state["warned"] = 0, False
-    else:
-        state["failures"] = state.get("failures", 0) + 1
-        if state["failures"] >= FAIL_ALERT_AFTER and not state.get("warned"):
-            tg.text(f"⚠️ Mercari checks have failed {state['failures']} times in a row. "
-                    "Mercari may have changed something or be blocking this server. "
-                    "Try updating mercapi: pip install -U mercapi")
-            state["warned"] = True
+                "You'll get a message for each new listing.")
+    if broken:
+        names = "\n".join(f"• {html.escape(l)}: {html.escape(e)}" for l, e in broken)
+        tg.text(f"⚠️ These searches have failed {FAIL_ALERT_AFTER} checks in a row:\n{names}\n"
+                "The site may have changed or be blocking the bot. Other searches keep running.")
+    if recovered:
+        tg.text("✅ Working again:\n" + "\n".join(f"• {html.escape(l)}" for l in recovered))
 
 
 def get_chat_id(token):
@@ -306,8 +483,17 @@ def get_chat_id(token):
         print(f"TELEGRAM_CHAT_ID={cid}   ({name})")
 
 
+def migrate(state):
+    # Searches saved by the first version: mark as already set up.
+    for entry in state.get("searches", {}).values():
+        if entry.get("seen") and "init" not in entry:
+            entry["init"] = True
+    state.pop("failures", None)
+    state.pop("warned", None)
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Mercari Japan -> Telegram new listing alerts")
+    ap = argparse.ArgumentParser(description="Mercari / Yahoo -> Telegram new listing alerts")
     ap.add_argument("--loop", type=int, metavar="SECONDS", help="keep running, checking every N seconds")
     ap.add_argument("--get-chat-id", action="store_true", help="print your Telegram chat ID")
     ap.add_argument("--test", action="store_true", help="send a test message")
@@ -325,12 +511,13 @@ def main():
     tg = Telegram(token, chat_id)
 
     if a.test:
-        tg.text("👋 Mercari alert bot is connected.")
+        tg.text("👋 Alert bot is connected.")
         print("Test message sent.")
         return
 
     while True:
         state = load_state()
+        migrate(state)
         asyncio.run(check_once(tg, state))
         save_state(state)
         if not a.loop:
